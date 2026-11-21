@@ -1,0 +1,27 @@
+# Media decode errors -> clean HTTP 400, on top of the live Gemma-4 toolfold image.
+# Undecodable media (e.g. an HLS playlist sent as a base64 video, truncated or
+# empty images) raised a plain ValueError: the client got a 400, but the
+# catch-all `Exception` handler runs in Starlette's ServerErrorMiddleware, which
+# re-raises it ("Exception in ASGI application" traceback, recorded as 5xx by the
+# Prometheus middleware). A decompression-bomb image was a real 500.
+#   1. api_server.py: register the client-error types explicitly (upstream #44303).
+#   2. connector.py: decode failures -> VLLMValidationError naming the modality
+#      and a short reason, never the URL.
+# Patch verified to apply with --fuzz=0 against the image's installed tree.
+FROM dekaregistry.cloudeka.id/cloudeka-system/vllm-openai-dev:v0.24.0-mwr4-penaltyoom3-media400-grammar400r2-toolfold@sha256:c5b29f2174c274cb2ea92db19f357c178e0de27cc7b02312d28c3bc1fab42e77
+
+# The image runs as UID 1000; site-packages needs root to patch.
+USER root
+
+COPY patches/media-decode-400.patch /tmp/media-decode-400.patch
+COPY patches/media-decode-400-verify.py /tmp/media-decode-400-verify.py
+
+# Fail the build unless the patch applies exactly and the check passes.
+RUN set -e; \
+    VLLM_DIR=$(python3 -c "import vllm, os; print(os.path.dirname(vllm.__file__))"); \
+    cd "$(dirname "$VLLM_DIR")"; \
+    patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/media-decode-400.patch; \
+    cd /tmp && CUDA_VISIBLE_DEVICES= python3 -I /tmp/media-decode-400-verify.py; \
+    rm /tmp/media-decode-400.patch /tmp/media-decode-400-verify.py
+
+USER 1000

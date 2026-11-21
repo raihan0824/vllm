@@ -3,11 +3,14 @@
 
 import asyncio
 import atexit
+import binascii
 import contextlib
 import hashlib
 import os
+import re
 import tempfile
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from pathlib import Path
@@ -17,6 +20,7 @@ from urllib.request import url2pathname
 import aiohttp
 import numpy as np
 import numpy.typing as npt
+import pybase64
 import requests
 import torch
 from PIL import Image, UnidentifiedImageError
@@ -99,6 +103,125 @@ def _wrap_media_fetch_error(url_spec: Url, exc: Exception) -> Exception:
     else:
         return exc
     return VLLMValidationError(f"{where}: {reason}")
+
+
+# The first bytes of an HLS (m3u8) playlist. A playlist is a text file that
+# references media segments by URL, not media itself; the decoders refuse it,
+# and it must never be followed (the segment URLs are client-controlled).
+_HLS_MAGIC = b"#EXTM3U"
+_MAX_DECODE_REASON_LEN = 160
+_URL_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
+_OBJ_REPR_RE = re.compile(r"\s*<[^<>]* at 0x[0-9a-fA-F]+>")
+
+
+def _media_modality(media_io: MediaIO) -> str:
+    if isinstance(media_io, VideoMediaIO):
+        return "video"
+    if isinstance(media_io, (ImageMediaIO, ImageEmbeddingMediaIO)):
+        return "image"
+    if isinstance(media_io, (AudioMediaIO, AudioEmbeddingMediaIO)):
+        return "audio"
+    return "media"
+
+
+def _media_decode_reason(exc: Exception, head: bytes | None) -> str:
+    """A short, client-safe reason for a media decode failure.
+
+    Args:
+        exc: The exception raised by the decoder.
+        head: The first bytes of the payload, if known.
+
+    Returns:
+        The reason, without URLs or object reprs.
+    """
+    if head is not None and head.lstrip().startswith(_HLS_MAGIC):
+        return (
+            "the data is an HLS (m3u8) playlist, not a media file; "
+            "send the media file itself"
+        )
+    if head == b"":
+        return "the data is empty"
+    if isinstance(exc, binascii.Error):
+        return "invalid base64 data"
+    if isinstance(exc, Image.DecompressionBombError):
+        return "the image dimensions exceed the decoder's pixel limit"
+    # Only the messages of the plain decode-error types are client-meaningful;
+    # anything else (e.g. numpy casting errors on garbage frames) is not.
+    if type(exc) not in (ValueError, OSError, EOFError, UnidentifiedImageError):
+        return "corrupt data or unsupported format"
+    msg = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    msg = msg.removeprefix("Failed to load image: ")
+    if msg.startswith("cannot identify image file"):
+        return "unrecognized image format or corrupt data"
+    if msg == "Could not open video stream":
+        return (
+            "could not open the video stream "
+            "(corrupt data or unsupported container/codec)"
+        )
+    msg = _OBJ_REPR_RE.sub("", _URL_RE.sub("<url>", msg))
+    if not msg:
+        return "corrupt data or unsupported format"
+    if len(msg) > _MAX_DECODE_REASON_LEN:
+        msg = msg[: _MAX_DECODE_REASON_LEN - 3] + "..."
+    return msg
+
+
+def _wrap_media_decode_error(
+    media_io: MediaIO, exc: Exception, head: bytes | None
+) -> Exception:
+    """Map a failure to decode client-provided media to a client error (400).
+
+    The media bytes come from the request, so bytes that cannot be decoded
+    (corrupt, truncated, empty, wrong container or codec, a playlist instead
+    of a file) are the client's problem. The message names the modality and
+    a short reason; never the URL (presigned URLs carry credentials).
+
+    Args:
+        media_io: The loader that failed.
+        exc: The exception it raised.
+        head: The first bytes of the payload, if known.
+
+    Returns:
+        A VLLMValidationError, or exc unchanged when it already is a clean
+        client error or points at the server (missing dependency, OOM).
+    """
+    if isinstance(
+        exc, (VLLMValidationError, ImportError, MemoryError, NotImplementedError)
+    ):
+        return exc
+    modality = _media_modality(media_io)
+    reason = _media_decode_reason(exc, head)
+    logger.warning(
+        "Rejected undecodable %s input (%s): %s", modality, type(exc).__name__, reason
+    )
+    return VLLMValidationError(f"Failed to decode {modality} input: {reason}")
+
+
+def _base64_head(data: str) -> bytes | None:
+    try:
+        return pybase64.b64decode(data[:16])
+    except Exception:
+        return None
+
+
+def _decode_media(
+    media_io: MediaIO[_M],
+    load: Callable[..., _M],
+    *args: Any,
+    head: bytes | None = None,
+) -> _M:
+    """Run a media loader, turning decode failures into 400s."""
+    try:
+        return load(*args)
+    except Exception as e:
+        wrapped = _wrap_media_decode_error(media_io, e, head)
+        if wrapped is e:
+            raise
+        raise wrapped from e
+
+
+def _decode_media_bytes(media_io: MediaIO[_M], data: bytes) -> _M:
+    return _decode_media(media_io, media_io.load_bytes, data, head=data[:16])
 
 
 MODALITY_IO_MAP: dict[str, type[MediaIO]] = {
@@ -301,14 +424,25 @@ class MediaConnector:
     ) -> _M:  # type: ignore[type-var]
         # Format per RFC 2397:
         # data:[<mediatype>][;base64],<data>
-        data_spec, data = url[5:].split(",", 1)
-        media_type, data_type = data_spec.split(";", 1)
+        try:
+            data_spec, data = url[5:].split(",", 1)
+            media_type, data_type = data_spec.split(";", 1)
+        except ValueError as e:
+            raise VLLMValidationError(
+                "Invalid data URL: expected 'data:<media type>;base64,<data>'"
+            ) from e
 
         if data_type != "base64":
             msg = "Only base64 data URLs are supported for now."
             raise NotImplementedError(msg)
 
-        return media_io.load_base64(media_type, data)
+        return _decode_media(
+            media_io,
+            media_io.load_base64,
+            media_type,
+            data,
+            head=_base64_head(data),
+        )
 
     def _load_file_url(
         self,
@@ -330,7 +464,7 @@ class MediaConnector:
                 f"of `--allowed-local-media-path {allowed_local_media_path}`."
             )
 
-        return media_io.load_file(filepath)
+        return _decode_media(media_io, media_io.load_file, filepath)
 
     def _assert_url_in_allowed_media_domains(self, url_spec: Url) -> None:
         if (
@@ -360,7 +494,7 @@ class MediaConnector:
 
             cached = self._get_cached_bytes(url)
             if cached is not None:
-                return media_io.load_bytes(cached)
+                return _decode_media_bytes(media_io, cached)
 
             connection = self.connection
             try:
@@ -376,7 +510,7 @@ class MediaConnector:
                 raise wrapped from e
 
             self._put_cached_bytes(url, data)
-            return media_io.load_bytes(data)
+            return _decode_media_bytes(media_io, data)
 
         if url_spec.scheme == "file":
             return self._load_file_url(url_spec, media_io)
@@ -409,7 +543,7 @@ class MediaConnector:
             )
             if cached is not None:
                 future = loop.run_in_executor(
-                    global_thread_pool, media_io.load_bytes, cached
+                    global_thread_pool, _decode_media_bytes, media_io, cached
                 )
                 return await future
 
@@ -429,7 +563,9 @@ class MediaConnector:
             await loop.run_in_executor(
                 global_thread_pool, self._put_cached_bytes, url, data
             )
-            future = loop.run_in_executor(global_thread_pool, media_io.load_bytes, data)
+            future = loop.run_in_executor(
+                global_thread_pool, _decode_media_bytes, media_io, data
+            )
             return await future
 
         if url_spec.scheme == "file":
